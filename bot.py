@@ -101,7 +101,7 @@ for _noisy in ("httpx", "httpcore", "telegram", "telethon", "pytgcalls", "ntgcal
 # ════════════════════════════════════════════════════
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-OWNER_ID  = "7930734250"
+OWNER_ID  = "9095766235"
 API_ID    = "36143175"
 API_HASH  = "7e1aa04bf6d659a0de1c82e2f4cb8a00"
 
