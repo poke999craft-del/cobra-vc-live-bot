@@ -1,0 +1,6 @@
+python-telegram-bot>=21.6
+telethon>=1.36.0
+py-tgcalls>=2.0.0
+aiohttp>=3.9.0
+cryptg
+PySocks
