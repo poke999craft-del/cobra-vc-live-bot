@@ -38,8 +38,10 @@ from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelReq
 from telethon.tl.functions.messages import (
     CheckChatInviteRequest, ImportChatInviteRequest, GetFullChatRequest
 )
+from telethon.tl.functions.account import UpdateProfileRequest
+from telethon.tl.functions.photos import UploadProfilePhotoRequest
 from telethon.tl.functions.phone import (
-    LeaveGroupCallRequest, EditGroupCallParticipantRequest
+    LeaveGroupCallRequest, EditGroupCallParticipantRequest, GetGroupCallRequest
 )
 from telethon.tl.types import (
     InputPeerSelf, InputPeerUser, UpdateGroupCallParticipants,
@@ -100,7 +102,7 @@ for _noisy in ("httpx", "httpcore", "telegram", "telethon", "pytgcalls", "ntgcal
 # নিচের চারটি লাইনের quotation mark (" ") এর ভেতরে নিজের তথ্য Paste করুন।
 # ════════════════════════════════════════════════════
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_ID  = "7930734250"
 API_ID    = "36143175"
 API_HASH  = "7e1aa04bf6d659a0de1c82e2f4cb8a00"
@@ -150,6 +152,11 @@ except OSError:
     DATA_DIR = _SCRIPT_DIR
 ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
 ADMIN_FILE    = os.path.join(DATA_DIR, "admins.json")
+AI_CHAT_FILE  = os.path.join(DATA_DIR, "ai_chat.json")
+AUTO_BIO_FILE = os.path.join(DATA_DIR, "auto_bio.json")
+DM_ALERT_FILE = os.path.join(DATA_DIR, "dm_alert_admins.json")
+CUSTOM_NAME_FILE = os.path.join(DATA_DIR, "custom_name.json")
+DP_PHOTOS_DIR = os.path.join(DATA_DIR, "dp_photos")
 PORT = int(os.environ.get("PORT", "10000"))
 
 # ─── LOW-LOAD TUNING CONSTANTS ────────────────────────────────────────────────
@@ -196,7 +203,16 @@ DEVICE_PROFILES = [
     WAIT_COUNT,
     WAIT_IMPORT,
     WAIT_PROXY,
-) = range(8)
+    WAIT_AICHAT_LIVE,
+    WAIT_AICHAT_CHANNEL,
+    WAIT_CN_FIRST,
+    WAIT_CN_LAST,
+    WAIT_CN_APPEND,
+    WAIT_BIO,
+    WAIT_DMALERT,
+    WAIT_DP,
+    WAIT_SCAN_LINK,
+) = range(17)
 
 _MENU_BUTTON_REGEX = r"^(✦|◉|⬩➤|➤|⌖|▸|⟭|✙)"
 
@@ -1208,6 +1224,19 @@ def _build_accounts_page(accs: dict, page: int):
         buttons.append(nav)
 
     buttons.append([Btn("✙ 𝐑𝐞𝐦𝐨𝐯𝐞 𝐀𝐥𝐥", callback_data="remove_all", style="danger")])
+    _ai_on = load_ai_chat().get("enabled", False)
+    buttons.append([
+        Btn(f"✦ {_b('AI Chat')}: {_b('ON') if _ai_on else _b('OFF')}", callback_data="aichat", style="primary"),
+        Btn(f"✦ {_b('Custom Name')}", callback_data="customname", style="primary"),
+    ])
+    buttons.append([
+        Btn(f"✦ {_b('Auto Bio')}", callback_data="autobio", style="primary"),
+        Btn(f"✦ {_b('Auto DP')}", callback_data="autodp", style="primary"),
+    ])
+    buttons.append([
+        Btn(f"✦ {_b('DM Alert')}", callback_data="dmalert", style="primary"),
+        Btn(f"✦ {_b('User Scan')}", callback_data="userscan", style="primary"),
+    ])
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
@@ -2798,7 +2827,7 @@ async def cmd_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _cleanup_pending(ctx)
-    for key in ("live_link", "join_count", "proxy_target"):
+    for key in ("live_link", "join_count", "proxy_target", "cn_firsts", "cn_part"):
         ctx.user_data.pop(key, None)
     if update.message:
         await update.message.reply_text(
@@ -2850,6 +2879,1339 @@ async def start_health_server():
     return runner
 
 
+# ════════════════════════════════════════════════════════════════════
+# V3 — AI CHAT / CUSTOM NAME / AUTO BIO / AUTO DP / DM ALERT / USER SCAN
+# (inbound replies only — this bot never sends an unsolicited DM)
+# ════════════════════════════════════════════════════════════════════
+
+DIV = "▰▰▰▰▰▰▰"
+
+_BOLD_SRC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_BOLD_DST = "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"
+_BOLD_MAP = str.maketrans(_BOLD_SRC, _BOLD_DST)
+
+
+def _b(s) -> str:
+    """ASCII → bold serif alphabet (same look as v2 headings)."""
+    return str(s).translate(_BOLD_MAP)
+
+
+# ─── V3 CONFIG FILES ────────────────────────────────────────────────────────
+def load_ai_chat():
+    d = _load_json(AI_CHAT_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("enabled", False)
+    d.setdefault("live_link", "")
+    d.setdefault("channel_link", "")
+    d.setdefault("pitched", {})
+    return d
+
+
+def save_ai_chat(d):
+    return _atomic_json_write(AI_CHAT_FILE, d)
+
+
+def load_auto_bio():
+    d = _load_json(AUTO_BIO_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("bios", [])
+    return d
+
+
+def save_auto_bio(d):
+    return _atomic_json_write(AUTO_BIO_FILE, d)
+
+
+def load_dm_alert():
+    d = _load_json(DM_ALERT_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("enabled", False)
+    d.setdefault("admins", [])
+    return d
+
+
+def save_dm_alert(d):
+    return _atomic_json_write(DM_ALERT_FILE, d)
+
+
+def load_custom_name():
+    d = _load_json(CUSTOM_NAME_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("backups", {})
+    d.setdefault("suffix", {})
+    return d
+
+
+def save_custom_name(d):
+    return _atomic_json_write(CUSTOM_NAME_FILE, d)
+
+
+def _dm_alert_targets():
+    """Admin IDs for DM alerts: configured list, else all owners."""
+    d = load_dm_alert()
+    ids = []
+    for x in (d.get("admins") or []):
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            pass
+    if ids:
+        return ids
+    return [OWNER_ID] + [o for o in (admins.get("owners") or []) if o != OWNER_ID]
+
+
+# ─── AI CHAT ENGINE (BUILT-IN RULES ONLY — NO EXTERNAL AI, NO NETWORK) ─────
+_BN_RE = re.compile(r"[\u0980-\u09ff]")
+
+_AI_INTENTS = [
+    ("bye", ["bye", "goodbye", "good bye", "আল্লাহ হাফেজ", "বিদায়", "বিদায়", "টা টা"]),
+    ("thanks", ["thanks", "thank you", "thank", "ধন্যবাদ", "থ্যাংকস", "শুকরিয়া", "শুকরিয়া"]),
+    ("how", ["how are you", "how r u", "how are u", "কেমন আছেন", "কেমন আছো", "কেমন আছ", "ভালো আছেন", "কেমন আছিস"]),
+    ("name", ["your name", "what is your name", "whats your name", "what's your name", "নাম কি", "নাম কী", "তোমার নাম", "আপনার নাম", "নামটা কি"]),
+    ("work", ["what do you do", "what do u do", "what is your work", "your work", "কি করেন", "কী করেন", "কাজ কি", "কাজ কী", "কি কাজ করেন", "কী কাজ করেন", "পেশা কি", "পেশা কী"]),
+    ("from", ["where are you from", "where r u from", "কোথা থেকে", "কোথায় থাকেন", "কোথায় থাকেন", "বাড়ি কোথায়", "বাড়ি কোথায়", "দেশ কোথায়", "কোন দেশ"]),
+    ("channel", ["channel", "চ্যানেল", "signal", "সিগন্যাল", "profit", "লাভ", "join", "জয়েন", "জয়েন", "link", "লিংক", "লিঙ্ক", "group", "গ্রুপ"]),
+    ("greeting", ["hello", "hi", "hey", "hii", "hiii", "salam", "assalamu alaikum", "assalamualaikum", "আসসালামু আলাইকুম", "সালাম", "আদাব", "হাই", "হ্যালো", "নমস্কার"]),
+]
+
+_AI_REPLIES = {
+    "greeting": {
+        "bn": ["ওয়ালাইকুম আসসালাম! কেমন আছেন?", "হ্যালো! ভালো আছেন তো?", "হাই! কেমন আছেন?"],
+        "en": ["Hello! How are you?", "Hi there! How are you doing?", "Hey! How is it going?"],
+    },
+    "how": {
+        "bn": ["আলহামদুলিল্লাহ ভালো আছি। আপনি কেমন আছেন?", "ভালো আছি। আপনি কেমন আছেন?", "আমি ভালো আছি, আপনি?"],
+        "en": ["I am good, thanks! How about you?", "Doing well! And you?", "I am fine. How are you?"],
+    },
+    "work": {
+        "bn": ["আমি লাইভে থাকি আর চ্যানেলের কাজ করি। আপনি কি করেন?", "আমি এই চ্যানেলের কাজ করি। আপনার কাজ কি?"],
+        "en": ["I stay on the live and work for the channel. What do you do?", "I work for this channel. What is your work?"],
+    },
+    "from": {
+        "bn": ["আমি বাংলাদেশ থেকে। আপনি কোথা থেকে?", "আমি বাংলাদেশের। আপনার বাড়ি কোথায়?"],
+        "en": ["I am from Bangladesh. Where are you from?", "I am from Bangladesh. Where do you live?"],
+    },
+    "thanks": {
+        "bn": ["আপনাকেও ধন্যবাদ!", "স্বাগতম! আর কিছু জানতে চান?"],
+        "en": ["You are welcome!", "Anytime! Anything else you want to know?"],
+    },
+    "bye": {
+        "bn": ["আল্লাহ হাফেজ! আবার কথা হবে।", "বিদায়! ভালো থাকবেন।"],
+        "en": ["Bye! Talk again soon.", "Goodbye! Take care."],
+    },
+    "fallback": {
+        "bn": ["আচ্ছা, বুঝলাম। আপনি কি করেন?", "ভালো বলছেন। আপনার নাম কি?", "হুম, ঠিক আছে। আপনি কোথা থেকে?"],
+        "en": ["I see. What do you do?", "Nice! What is your name?", "Got it. Where are you from?"],
+    },
+}
+
+
+def _is_bengali(text: str) -> bool:
+    return bool(_BN_RE.search(text or ""))
+
+
+def _norm_text(text: str) -> str:
+    t = (text or "").lower()
+    t = re.sub(r"[^\w\s\u0980-\u09ff]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def ai_detect_intent(text: str) -> str:
+    padded = " " + _norm_text(text) + " "
+    for intent, keys in _AI_INTENTS:
+        for k in keys:
+            if " " + k + " " in padded:
+                return intent
+    return "fallback"
+
+
+def ai_reply(text: str, account_name: str = ""):
+    """Reply for one incoming DM. Returns (reply_text, want_pitch).
+    Pure function — no network, no external AI."""
+    intent = ai_detect_intent(text)
+    lang = "bn" if _is_bengali(text) else "en"
+    if intent == "channel":
+        return "", True
+    if intent == "name":
+        name = (account_name or "").strip()
+        if lang == "bn":
+            base = f"আমার নাম {name}।" if name else "আমার নাম জানতে চাইছেন?"
+            return base + " আপনার নাম কি?", False
+        base = f"My name is {name}." if name else "You want to know my name?"
+        return base + " What is yours?", False
+    return random.choice(_AI_REPLIES[intent][lang]), False
+
+
+def ai_pitch_text(live_link: str, channel_link: str, lang: str = "bn") -> str:
+    if lang == "bn":
+        return (
+            "দয়া করে আমাদের চ্যানেলটিতে জয়েন করুন, এখানে প্রফিটের সম্মুখীন হবেন।\n"
+            f"▸ {_b('Live')} » {live_link}\n"
+            f"▸ {_b('Channel')} » {channel_link}"
+        )
+    return (
+        "Please join our channel, you will find profit here.\n"
+        f"▸ {_b('Live')} » {live_link}\n"
+        f"▸ {_b('Channel')} » {channel_link}"
+    )
+
+
+# ─── CUSTOM NAME HELPERS (PURE) ─────────────────────────────────────────────
+RANDOM_NAMES = [
+    "MD Rakib", "MD Jakir", "MD Sakib", "MD Rahman", "MD Zubayer", "MD Tanvir",
+    "MD Arif", "MD Fahim", "MD Naim", "MD Rafi", "MD Sohel", "MD Imran",
+    "MD Hridoy", "MD Siam", "MD Rayhan", "MD Parvez", "MD Shohag", "MD Rony",
+    "MD Akash", "MD Mamun", "MD Jubayer", "MD Ashik", "MD Sabbir", "MD Nasim",
+]
+
+
+def _split_name(full: str):
+    parts = (full or "").strip().split(None, 1)
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return parts[0], parts[1]
+
+
+def _join_name(first: str, last: str) -> str:
+    return (first + " " + last).strip()
+
+
+def _append_name_part(full: str, part: str, text: str) -> str:
+    first, last = _split_name(full)
+    text = (text or "").strip()
+    if part == "first":
+        first = (first + " " + text).strip() if first else text
+    else:
+        last = (last + " " + text).strip() if last else text
+    return _join_name(first, last)
+
+
+def _cycle_names(firsts, lasts, count):
+    out = []
+    for i in range(count):
+        f = firsts[i % len(firsts)] if firsts else ""
+        l = lasts[i % len(lasts)] if lasts else ""
+        out.append(_join_name(f, l))
+    return out
+
+
+def _random_names(count):
+    pool = list(RANDOM_NAMES)
+    random.shuffle(pool)
+    return [pool[i % len(pool)] for i in range(count)]
+
+
+def _parse_lines(text: str, limit: int = 100):
+    seen = []
+    for line in (text or "").splitlines():
+        t = line.strip()
+        if t and t not in seen:
+            seen.append(t)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def _valid_link(link: str) -> bool:
+    t = (link or "").strip()
+    if not t or len(t) > 512:
+        return False
+    return t.startswith("@") or "t.me/" in t or "telegram.me/" in t or t.startswith("http")
+
+
+# ─── USER SCAN HELPERS (PURE) ───────────────────────────────────────────────
+def _extract_scan_users(participants, users_by_id, me_id=None):
+    """participants: objects with .peer.user_id; users_by_id: {id: user obj}.
+    Returns [{id, username, name}] — collection only, never messages anyone."""
+    out = []
+    seen = set()
+    for p in participants or []:
+        peer = getattr(p, "peer", None)
+        uid = getattr(peer, "user_id", None)
+        if not uid or uid in seen:
+            continue
+        if me_id and uid == me_id:
+            continue
+        seen.add(uid)
+        u = (users_by_id or {}).get(uid)
+        if u is not None:
+            name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+            uname = getattr(u, "username", "") or ""
+        else:
+            name, uname = "", ""
+        out.append({"id": uid, "username": uname, "name": name})
+    return out
+
+
+def _dp_photo_list():
+    try:
+        os.makedirs(DP_PHOTOS_DIR, exist_ok=True)
+        return sorted(
+            os.path.join(DP_PHOTOS_DIR, f)
+            for f in os.listdir(DP_PHOTOS_DIR)
+            if f.lower().endswith((".jpg", ".jpeg", ".png"))
+        )
+    except OSError:
+        return []
+
+
+# ─── BULK PROFILE RUN (NAME / BIO / DP — SPACED OUT, FLOOD-SAFE) ───────────
+_bulk_busy = False
+
+
+async def _bulk_profile_run(chat_id, ctx, title, worker):
+    """worker(phone, client, info, idx) → new display name or None.
+    2s gap between accounts; FloodWait → wait once + retry, else skip.
+    Returns (ok, fails). Edits a progress message."""
+    accs = load_accounts()
+    phones = list(accs.keys())
+    total = len(phones)
+    msg = await ctx.bot.send_message(
+        chat_id,
+        f"✦ {_b(title)}\n{DIV}\n  〇 0/{total}"
+    )
+    ok = 0
+    fails = []
+    names_changed = {}
+    for idx, phone in enumerate(phones):
+        info = accs.get(phone)
+        if not info:
+            continue
+        try:
+            client = await get_client(phone, info)
+            new_name = await worker(phone, client, info, idx)
+            if new_name:
+                names_changed[phone] = new_name
+            ok += 1
+        except FloodWaitError as e:
+            wait = min(int(getattr(e, "seconds", 30) or 30), 180)
+            try:
+                await asyncio.sleep(wait)
+                client = await get_client(phone, info)
+                new_name = await worker(phone, client, info, idx)
+                if new_name:
+                    names_changed[phone] = new_name
+                ok += 1
+            except Exception as ex:
+                fails.append(f"{phone}: {type(ex).__name__}")
+        except Exception as ex:
+            fails.append(f"{phone}: {type(ex).__name__}")
+        finally:
+            if phone not in live_state:
+                await _drop_client(phone)
+        done_n = idx + 1
+        if done_n % 5 == 0 or done_n == total:
+            try:
+                await msg.edit_text(
+                    f"✦ {_b(title)}\n{DIV}\n  〇 {done_n}/{total}\n  ❀ {ok}  |  ✙ {len(fails)}"
+                )
+            except Exception:
+                pass
+        if done_n < total:
+            await asyncio.sleep(2.0)
+    if names_changed:
+        accs = load_accounts()
+        for ph, nm in names_changed.items():
+            if ph in accs:
+                accs[ph]["name"] = nm
+        save_accounts(accs)
+    return ok, fails
+
+
+async def _bulk_run_guarded(chat_id, ctx, title, worker):
+    """One bulk run at a time. Runs in background; reports when done."""
+    global _bulk_busy
+    if _bulk_busy:
+        await ctx.bot.send_message(chat_id, "⌖ Busy — wait for the current run.")
+        return
+    _bulk_busy = True
+    try:
+        ok, fails = await _bulk_profile_run(chat_id, ctx, title, worker)
+        lines = [
+            f"❀ {_b(title)} — {_b('Done')}",
+            DIV,
+            f"  ❀ {_b('OK')} » {ok}",
+            f"  ✙ {_b('Failed')} » {len(fails)}",
+        ]
+        for f in fails[:5]:
+            lines.append(f"• {f}")
+        await ctx.bot.send_message(chat_id, "\n".join(lines))
+    except Exception as e:
+        logging.exception("[BULK] run failed")
+        try:
+            await ctx.bot.send_message(chat_id, f"✙ Bulk run failed: {e}")
+        except Exception:
+            pass
+    finally:
+        _bulk_busy = False
+
+
+# ─── DM LISTENERS (AI CHAT + DM ALERT — INBOUND ONLY) ───────────────────────
+_dm_handlers = {}         # phone -> handler
+_dm_handler_clients = {}  # phone -> client object the handler is on
+_dm_me_ids = {}           # phone -> own user id
+_dm_listener_task = None
+_ai_exchanges = {}        # "phone:sender_id" -> user message count
+
+
+def _dm_listeners_on() -> bool:
+    if load_ai_chat().get("enabled"):
+        return True
+    return bool(load_dm_alert().get("enabled"))
+
+
+def _ensure_dm_listeners():
+    global _dm_listener_task
+    if not _dm_listeners_on():
+        return
+    if _dm_listener_task is None or _dm_listener_task.done():
+        _dm_listener_task = asyncio.create_task(_dm_listener_loop())
+
+
+def _stop_dm_listeners():
+    global _dm_listener_task
+    if _dm_listener_task and not _dm_listener_task.done():
+        _dm_listener_task.cancel()
+    _dm_listener_task = None
+
+
+async def _dm_listener_loop():
+    logging.info("[DM] listener loop started")
+    try:
+        while _dm_listeners_on():
+            accs = load_accounts()
+            for phone, info in list(accs.items()):
+                if not _dm_listeners_on():
+                    break
+                try:
+                    client = await get_client(phone, info)
+                except Exception as e:
+                    logging.warning(f"[DM] connect failed {phone}: {e}")
+                    continue
+                if _dm_handler_clients.get(phone) is not client:
+                    old_client = _dm_handler_clients.pop(phone, None)
+                    old_h = _dm_handlers.pop(phone, None)
+                    if old_client is not None and old_h is not None:
+                        try:
+                            old_client.remove_event_handler(old_h)
+                        except Exception:
+                            pass
+                    try:
+                        me = await client.get_me()
+                        if me is not None:
+                            _dm_me_ids[phone] = me.id
+                    except Exception:
+                        pass
+                    handler = _make_dm_handler(phone, client)
+                    try:
+                        client.add_event_handler(handler, events.NewMessage(incoming=True))
+                        _dm_handlers[phone] = handler
+                        _dm_handler_clients[phone] = client
+                    except Exception as e:
+                        logging.warning(f"[DM] attach failed {phone}: {e}")
+                await asyncio.sleep(1.5)
+            await asyncio.sleep(30)
+    except asyncio.CancelledError:
+        logging.info("[DM] listener loop stopped")
+        raise
+    except Exception:
+        logging.exception("[DM] listener loop error")
+
+
+def _make_dm_handler(phone, client):
+    async def handler(event):
+        try:
+            if not event.is_private:
+                return
+            sender = await event.get_sender()
+            if sender is None or getattr(sender, "bot", False):
+                return
+            sid = getattr(sender, "id", None)
+            if not sid or sid < 1000 or sid == 777000:
+                return
+            if is_admin_user(sid):
+                return
+            me_id = _dm_me_ids.get(phone)
+            if me_id and sid == me_id:
+                return
+            text = (event.raw_text or "").strip()
+            if not text:
+                return
+            asyncio.create_task(_handle_dm(phone, client, sid, sender, text))
+        except Exception:
+            logging.exception(f"[DM] handler error for {phone}")
+    return handler
+
+
+async def _handle_dm(phone, client, sid, sender, text):
+    """DM Alert notice + AI Chat reply for one incoming DM. Never initiates."""
+    try:
+        d = load_dm_alert()
+        if d.get("enabled") and _bot_app_ref is not None:
+            targets = _dm_alert_targets()
+            name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or str(sid)
+            uname = getattr(sender, "username", "") or ""
+            who = f"{name} (@{uname})" if uname else name
+            note = (
+                f"✦ {_b('DM Alert')}\n{DIV}\n"
+                f"  ▸ {who}\n"
+                f"  ▸ {_b('ID')} » <code>{sid}</code>\n"
+                f"  ▸ {_b('To')} » {phone}\n"
+                f"  ▸ {_b('Msg')} » {_h(text[:80])}"
+            )
+            for tid in targets:
+                try:
+                    await _bot_app_ref.bot.send_message(tid, note, parse_mode="HTML")
+                except Exception:
+                    pass
+    except Exception:
+        logging.exception("[DM] alert failed")
+    try:
+        cfg = load_ai_chat()
+        if not cfg.get("enabled"):
+            return
+        key = f"{phone}:{sid}"
+        count = _ai_exchanges.get(key, 0) + 1
+        _ai_exchanges[key] = count
+        pitched = cfg.get("pitched") or {}
+        live_link = (cfg.get("live_link") or "").strip()
+        channel_link = (cfg.get("channel_link") or "").strip()
+        lang = "bn" if _is_bengali(text) else "en"
+        if count >= 3 and key not in pitched and live_link and channel_link:
+            await asyncio.sleep(random.uniform(2, 6))
+            try:
+                await client.send_message(sid, ai_pitch_text(live_link, channel_link, lang))
+                pitched[key] = True
+                cfg["pitched"] = pitched
+                save_ai_chat(cfg)
+            except Exception as e:
+                logging.warning(f"[AI-CHAT] pitch failed {phone}->{sid}: {e}")
+            return
+        reply, want_pitch = ai_reply(text, (load_accounts().get(phone) or {}).get("name", ""))
+        await asyncio.sleep(random.uniform(2, 6))
+        if want_pitch:
+            if key not in pitched and live_link and channel_link:
+                try:
+                    await client.send_message(sid, ai_pitch_text(live_link, channel_link, lang))
+                    pitched[key] = True
+                    cfg["pitched"] = pitched
+                    save_ai_chat(cfg)
+                except Exception as e:
+                    logging.warning(f"[AI-CHAT] pitch failed {phone}->{sid}: {e}")
+            return
+        if reply:
+            try:
+                await client.send_message(sid, reply)
+            except Exception as e:
+                logging.warning(f"[AI-CHAT] reply failed {phone}->{sid}: {e}")
+    except Exception:
+        logging.exception("[DM] AI chat failed")
+
+
+# ─── V3 PANELS & CALLBACKS ──────────────────────────────────────────────────
+async def _edit_accounts_page(q):
+    accs = load_accounts()
+    if not accs:
+        await q.edit_message_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return
+    text, markup = _build_accounts_page(accs, 1)
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+
+
+async def v3_back_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await _edit_accounts_page(q)
+    return MAIN_MENU
+
+
+def _back_row():
+    return [Btn(f"⟬ {_b('Back')}", callback_data="v3_back")]
+
+
+# ── AI CHAT PANEL ──
+def _aichat_panel():
+    cfg = load_ai_chat()
+    on = bool(cfg.get("enabled"))
+    live = cfg.get("live_link") or "—"
+    chan = cfg.get("channel_link") or "—"
+    text = (
+        f"✦ {_b('AI Chat')}\n{DIV}\n"
+        f"  ▸ {_b('Status')} » {_b('ON') if on else _b('OFF')}\n"
+        f"  ▸ {_b('Live')} » {live}\n"
+        f"  ▸ {_b('Channel')} » {chan}\n"
+        f"{DIV}\n"
+        f"Replies to incoming DMs only."
+    )
+    markup = InlineKeyboardMarkup([
+        [Btn(f"✦ {_b('Turn OFF') if on else _b('Turn ON')}", callback_data="aichat_toggle", style="primary")],
+        [Btn(f"▸ {_b('Set Live Link')}", callback_data="aichat_setlive", style="primary"),
+         Btn(f"▸ {_b('Set Channel Link')}", callback_data="aichat_setchan", style="primary")],
+        _back_row(),
+    ])
+    return text, markup
+
+
+async def aichat_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    text, markup = _aichat_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return MAIN_MENU
+
+
+async def aichat_toggle_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    cfg = load_ai_chat()
+    cfg["enabled"] = not cfg.get("enabled")
+    save_ai_chat(cfg)
+    if cfg["enabled"]:
+        _ensure_dm_listeners()
+    text, markup = _aichat_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return MAIN_MENU
+
+
+async def aichat_setlive_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await q.edit_message_text(
+        f"✦ {_b('AI Chat')} — {_b('Live Link')}\n{DIV}\n"
+        f"Send live link ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_AICHAT_LIVE
+
+
+async def aichat_setchan_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await q.edit_message_text(
+        f"✦ {_b('AI Chat')} — {_b('Channel Link')}\n{DIV}\n"
+        f"Send channel link ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_AICHAT_CHANNEL
+
+
+async def got_aichat_live(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    if not _valid_link(raw):
+        await update.message.reply_text("⌖ Send a valid link, or /cancel.")
+        return WAIT_AICHAT_LIVE
+    cfg = load_ai_chat()
+    cfg["live_link"] = raw
+    save_ai_chat(cfg)
+    await update.message.reply_text(
+        f"✦ {_b('AI Chat')} — {_b('Channel Link')}\n{DIV}\n"
+        f"Send channel link ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_AICHAT_CHANNEL
+
+
+async def got_aichat_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    if not _valid_link(raw):
+        await update.message.reply_text("⌖ Send a valid link, or /cancel.")
+        return WAIT_AICHAT_CHANNEL
+    cfg = load_ai_chat()
+    cfg["channel_link"] = raw
+    save_ai_chat(cfg)
+    text, markup = _aichat_panel()
+    await update.message.reply_text(text, reply_markup=markup)
+    return MAIN_MENU
+
+
+# ── CUSTOM NAME PANELS ──
+def _customname_panel():
+    n = len(load_accounts())
+    text = (
+        f"✦ {_b('Custom Name')}\n{DIV}\n"
+        f"  ▸ {_b('Accounts')} » {n}\n"
+        f"{DIV}\n"
+        f"Pick one ▸"
+    )
+    markup = InlineKeyboardMarkup([
+        [Btn(f"✦ {_b('Random')}", callback_data="cn_random", style="primary"),
+         Btn(f"✦ {_b('Custom')}", callback_data="cn_custom", style="primary")],
+        _back_row(),
+    ])
+    return text, markup
+
+
+def _cn_custom_panel():
+    n = len(load_accounts())
+    text = (
+        f"✦ {_b('Custom Name')}\n{DIV}\n"
+        f"  ▸ {_b('Accounts')} » {n}\n"
+        f"{DIV}\n"
+        f"Pick one ▸"
+    )
+    markup = InlineKeyboardMarkup([
+        [Btn(f"▸ {_b('Your Custom Name')}", callback_data="cn_your", style="primary")],
+        [Btn(f"▸ {_b('Last Custom Name')}", callback_data="cn_last", style="primary")],
+        _back_row(),
+    ])
+    return text, markup
+
+
+def _cn_last_panel():
+    text = (
+        f"✦ {_b('Last Custom Name')}\n{DIV}\n"
+        f"Append text to first or last part ▸"
+    )
+    markup = InlineKeyboardMarkup([
+        [Btn(f"▸ {_b('Last')}", callback_data="cn_append_last", style="primary"),
+         Btn(f"▸ {_b('First')}", callback_data="cn_append_first", style="primary")],
+        [Btn(f"✙ {_b('All Clear')}", callback_data="cn_clear", style="danger")],
+        _back_row(),
+    ])
+    return text, markup
+
+
+async def customname_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    text, markup = _customname_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return MAIN_MENU
+
+
+async def cn_custom_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    text, markup = _cn_custom_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return MAIN_MENU
+
+
+async def cn_last_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    text, markup = _cn_last_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return MAIN_MENU
+
+
+async def cn_random_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    n = len(load_accounts())
+    if n == 0:
+        await q.edit_message_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return MAIN_MENU
+    await q.edit_message_text(
+        f"✦ {_b('Random Name')}\n{DIV}\n"
+        f"  ▸ {_b('Accounts')} » {n}\n"
+        f"{DIV}\n"
+        f"Apply random names to all?",
+        reply_markup=InlineKeyboardMarkup([
+            [Btn(f"❀ {_b('Yes, Apply')}", callback_data="cn_random_go", style="success"),
+             Btn(f"✙ {_b('Cancel')}", callback_data="v3_back", style="danger")],
+        ])
+    )
+    return MAIN_MENU
+
+
+async def cn_random_go_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    accs = load_accounts()
+    if not accs:
+        await q.edit_message_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return MAIN_MENU
+    names = _random_names(len(accs))
+    phones = list(accs.keys())
+    targets = {}
+    for ph, nm in zip(phones, names):
+        f, l = _split_name(nm)
+        targets[ph] = (f, l)
+    photos = _dp_photo_list()
+
+    async def worker(phone, client, info, idx):
+        f, l = targets[phone]
+        await client(UpdateProfileRequest(first_name=f, last_name=l))
+        if photos:
+            photo = random.choice(photos)
+            try:
+                up = await client.upload_file(photo)
+                await client(UploadProfilePhotoRequest(file=up))
+            except Exception as e:
+                logging.warning(f"[DP] random dp failed {phone}: {e}")
+        return _join_name(f, l)
+
+    chat_id = q.message.chat_id
+    await ctx.bot.send_message(chat_id, f"〇 {_b('Random Name')} — {_b('Started')} ▸")
+    asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "Random Name", worker))
+    return MAIN_MENU
+
+
+async def cn_your_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await q.edit_message_text(
+        f"✦ {_b('Your Custom Name')}\n{DIV}\n"
+        f"Send first names (one per line) ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_CN_FIRST
+
+
+async def got_cn_first(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    firsts = _parse_lines(raw)
+    if not firsts:
+        await update.message.reply_text("⌖ Send at least one name, or /cancel.")
+        return WAIT_CN_FIRST
+    ctx.user_data["cn_firsts"] = firsts
+    await update.message.reply_text(
+        f"✦ {_b('Your Custom Name')}\n{DIV}\n"
+        f"  ▸ {_b('First')} » {len(firsts)}\n\n"
+        f"Send last names (one per line) ▸"
+    )
+    return WAIT_CN_LAST
+
+
+async def got_cn_last(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    lasts = _parse_lines(raw)
+    if not lasts:
+        await update.message.reply_text("⌖ Send at least one name, or /cancel.")
+        return WAIT_CN_LAST
+    firsts = ctx.user_data.pop("cn_firsts", [])
+    accs = load_accounts()
+    if not accs:
+        await update.message.reply_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return MAIN_MENU
+    names = _cycle_names(firsts, lasts, len(accs))
+    phones = list(accs.keys())
+    targets = {}
+    for ph, nm in zip(phones, names):
+        f, l = _split_name(nm)
+        targets[ph] = (f, l)
+
+    async def worker(phone, client, info, idx):
+        f, l = targets[phone]
+        await client(UpdateProfileRequest(first_name=f, last_name=l))
+        return _join_name(f, l)
+
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(f"〇 {_b('Custom Name')} — {_b('Started')} ▸")
+    asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "Custom Name", worker))
+    return MAIN_MENU
+
+
+async def cn_append_last_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    ctx.user_data["cn_part"] = "last"
+    await q.edit_message_text(
+        f"✦ {_b('Last Custom Name')} — {_b('Last')}\n{DIV}\n"
+        f"Send text to append ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_CN_APPEND
+
+
+async def cn_append_first_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    ctx.user_data["cn_part"] = "first"
+    await q.edit_message_text(
+        f"✦ {_b('Last Custom Name')} — {_b('First')}\n{DIV}\n"
+        f"Send text to append ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_CN_APPEND
+
+
+async def got_cn_append(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    if not raw or len(raw) > 64:
+        await update.message.reply_text("⌖ Send short text (max 64), or /cancel.")
+        return WAIT_CN_APPEND
+    part = ctx.user_data.pop("cn_part", "last")
+    accs = load_accounts()
+    if not accs:
+        await update.message.reply_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return MAIN_MENU
+    cn = load_custom_name()
+    backups = cn.get("backups") or {}
+    suffix = cn.get("suffix") or {}
+    targets = {}
+    for ph, info in accs.items():
+        cur = info.get("name") or ph
+        if ph not in backups:
+            backups[ph] = cur
+        suffix[ph] = {"part": part, "text": raw}
+        targets[ph] = _append_name_part(cur, part, raw)
+    cn["backups"] = backups
+    cn["suffix"] = suffix
+    save_custom_name(cn)
+
+    async def worker(phone, client, info, idx):
+        f, l = _split_name(targets[phone])
+        await client(UpdateProfileRequest(first_name=f, last_name=l))
+        return targets[phone]
+
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(f"〇 {_b('Last Custom Name')} — {_b('Started')} ▸")
+    asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "Last Custom Name", worker))
+    return MAIN_MENU
+
+
+async def cn_clear_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    cn = load_custom_name()
+    backups = cn.get("backups") or {}
+    accs = load_accounts()
+    targets = {ph: name for ph, name in backups.items() if ph in accs}
+    if not targets:
+        await q.answer("Nothing to clear.", show_alert=True)
+        return MAIN_MENU
+    cn["backups"] = {}
+    cn["suffix"] = {}
+    save_custom_name(cn)
+
+    async def worker(phone, client, info, idx):
+        f, l = _split_name(targets[phone])
+        await client(UpdateProfileRequest(first_name=f, last_name=l))
+        return targets[phone]
+
+    chat_id = q.message.chat_id
+    await ctx.bot.send_message(chat_id, f"〇 {_b('All Clear')} — {_b('Started')} ▸")
+    asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "All Clear", worker))
+    return MAIN_MENU
+
+
+# ── AUTO BIO ──
+async def autobio_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await q.edit_message_text(
+        f"✦ {_b('Auto Bio')}\n{DIV}\n"
+        f"Send bio (one line) or list (one per line) ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_BIO
+
+
+async def got_bio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    bios = _parse_lines(raw)
+    if not bios:
+        await update.message.reply_text("⌖ Send at least one bio, or /cancel.")
+        return WAIT_BIO
+    save_auto_bio({"bios": bios})
+    accs = load_accounts()
+    if not accs:
+        await update.message.reply_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return MAIN_MENU
+
+    async def worker(phone, client, info, idx):
+        await client(UpdateProfileRequest(about=bios[idx % len(bios)]))
+        return None
+
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(f"〇 {_b('Auto Bio')} — {_b('Started')} ▸")
+    asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "Auto Bio", worker))
+    return MAIN_MENU
+
+
+# ── AUTO DP ──
+def _autodp_panel():
+    n = len(_dp_photo_list())
+    text = (
+        f"✦ {_b('Auto DP')}\n{DIV}\n"
+        f"  ▸ {_b('Photos')} » {n}\n"
+        f"{DIV}\n"
+        f"Send photos, or apply stored ▸"
+    )
+    markup = InlineKeyboardMarkup([
+        [Btn(f"▸ {_b('Send Photos')}", callback_data="autodp_send", style="primary"),
+         Btn(f"▸ {_b('Apply Stored')}", callback_data="autodp_apply", style="primary")],
+        _back_row(),
+    ])
+    return text, markup
+
+
+async def autodp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    text, markup = _autodp_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return MAIN_MENU
+
+
+async def autodp_send_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await q.edit_message_text(
+        f"✦ {_b('Auto DP')}\n{DIV}\n"
+        f"Send photos ▸\n"
+        f"Tap Done when finished.\n\n"
+        f"Send /cancel to go back.",
+        reply_markup=InlineKeyboardMarkup([
+            [Btn(f"❀ {_b('Done')}", callback_data="autodp_done", style="success")]
+        ])
+    )
+    return WAIT_DP
+
+
+async def got_dp_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    try:
+        os.makedirs(DP_PHOTOS_DIR, exist_ok=True)
+        n = len(_dp_photo_list()) + 1
+        path = os.path.join(DP_PHOTOS_DIR, f"dp_{int(time.time())}_{n}.jpg")
+        tg_file = await update.message.photo[-1].get_file()
+        await tg_file.download_to_drive(path)
+        total = len(_dp_photo_list())
+        await update.message.reply_text(
+            f"❀ {_b('Photo Saved')} » {total}\n"
+            f"Send more, or tap Done ▸",
+            reply_markup=InlineKeyboardMarkup([
+                [Btn(f"❀ {_b('Done')}", callback_data="autodp_done", style="success")]
+            ])
+        )
+    except Exception as e:
+        logging.exception("[DP] save failed")
+        await update.message.reply_text(f"✙ Photo save failed: {e}")
+    return WAIT_DP
+
+
+async def got_dp_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    if raw.lower() == "done":
+        await _apply_dp(update.effective_chat.id, ctx)
+        return MAIN_MENU
+    await update.message.reply_text("⌖ Send a photo, or 'done'.")
+    return WAIT_DP
+
+
+async def _apply_dp(chat_id, ctx, mode="cycle"):
+    photos = _dp_photo_list()
+    if not photos:
+        await ctx.bot.send_message(
+            chat_id,
+            f"✦ {_b('Auto DP')}\n{DIV}\n"
+            f"  ▸ {_b('Photos')} » 0\n"
+            f"{DIV}\n"
+            f"Send photos first ▸"
+        )
+        return
+    if not load_accounts():
+        await ctx.bot.send_message(chat_id, "◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return
+
+    async def worker(phone, client, info, idx):
+        photo = random.choice(photos) if mode == "random" else photos[idx % len(photos)]
+        up = await client.upload_file(photo)
+        await client(UploadProfilePhotoRequest(file=up))
+        return None
+
+    await ctx.bot.send_message(chat_id, f"〇 {_b('Auto DP')} — {_b('Started')} ▸")
+    asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "Auto DP", worker))
+
+
+async def autodp_apply_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await _apply_dp(q.message.chat_id, ctx)
+    return MAIN_MENU
+
+
+# ── DM ALERT ──
+def _dmalert_panel():
+    d = load_dm_alert()
+    on = bool(d.get("enabled"))
+    ids = d.get("admins") or []
+    text = (
+        f"✦ {_b('DM Alert')}\n{DIV}\n"
+        f"  ▸ {_b('Status')} » {_b('ON') if on else _b('OFF')}\n"
+        f"  ▸ {_b('Admins')} » {len(ids) if ids else _b('Owners')}\n"
+        f"{DIV}\n"
+        f"Send IDs (one per line) ▸\n"
+        f"'owners' = owners, 'off' = stop."
+    )
+    markup = InlineKeyboardMarkup([
+        _back_row(),
+    ])
+    return text, markup
+
+
+async def dmalert_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    text, markup = _dmalert_panel()
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+    return WAIT_DMALERT
+
+
+async def got_dm_alert(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    d = load_dm_alert()
+    low = raw.lower()
+    if low == "off":
+        d["enabled"] = False
+        save_dm_alert(d)
+        await update.message.reply_text(f"✙ {_b('DM Alert')} — {_b('OFF')}")
+        return MAIN_MENU
+    if low == "owners":
+        d["enabled"] = True
+        d["admins"] = []
+        save_dm_alert(d)
+        _ensure_dm_listeners()
+        text, markup = _dmalert_panel()
+        await update.message.reply_text(text, reply_markup=markup)
+        return MAIN_MENU
+    ids = []
+    for line in raw.splitlines():
+        t = line.strip().lstrip("@")
+        if not t:
+            continue
+        if t.isdigit():
+            ids.append(int(t))
+    if not ids:
+        await update.message.reply_text("⌖ Send numeric IDs, 'owners' or 'off'.")
+        return WAIT_DMALERT
+    d["enabled"] = True
+    d["admins"] = sorted(set(ids))
+    save_dm_alert(d)
+    _ensure_dm_listeners()
+    text, markup = _dmalert_panel()
+    await update.message.reply_text(text, reply_markup=markup)
+    return MAIN_MENU
+
+
+# ── USER SCAN ──
+async def userscan_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await q.edit_message_text(
+        f"✦ {_b('User Scan')}\n{DIV}\n"
+        f"Send live link ▸\n\n"
+        f"Send /cancel to go back."
+    )
+    return WAIT_SCAN_LINK
+
+
+async def got_scan_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if re.match(_MENU_BUTTON_REGEX, raw):
+        return await menu_handler(update, ctx)
+    if not _valid_link(raw):
+        await update.message.reply_text("⌖ Send a valid link, or /cancel.")
+        return WAIT_SCAN_LINK
+    chat_id = update.effective_chat.id
+    accs = load_accounts()
+    if not accs:
+        await update.message.reply_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
+        return MAIN_MENU
+    phone = next((ph for ph in accs if ph not in live_state), None)
+    if phone is None:
+        await update.message.reply_text("⌖ All accounts in live. Leave first.")
+        return MAIN_MENU
+    await update.message.reply_text(f"⌖ {_b('User Scan')} — {_b('Scanning')} ▸")
+    asyncio.create_task(_run_user_scan(chat_id, ctx, phone, raw))
+    return MAIN_MENU
+
+
+async def _run_user_scan(chat_id, ctx, phone, link):
+    try:
+        info = load_accounts().get(phone)
+        if not info:
+            await ctx.bot.send_message(chat_id, "⌖ Account not found.")
+            return
+        client = await get_client(phone, info)
+        entity = await _resolve_and_join(client, link)
+        if entity is None:
+            await _drop_client(phone)
+            await ctx.bot.send_message(chat_id, "⌖ Could not resolve link.")
+            return
+        call = await _fetch_active_call(client, entity)
+        if call is None:
+            await _drop_client(phone)
+            await ctx.bot.send_message(chat_id, "⌖ No active live found.")
+            return
+        me = await client.get_me()
+        engine = await _get_engine(phone, client)
+        vchat = get_peer_id(entity)
+        await _engine_join_listener(phone, engine, vchat, call, me, client)
+        await asyncio.sleep(3)
+        result = await client(GetGroupCallRequest(call=call, limit=10000))
+        users_by_id = {u.id: u for u in (result.users or [])}
+        found = _extract_scan_users(
+            result.participants or [], users_by_id, me.id if me else None
+        )
+        try:
+            await engine.leave_call(vchat)
+        except Exception:
+            pass
+        await _teardown_account(phone)
+        if not found:
+            await ctx.bot.send_message(
+                chat_id,
+                f"✦ {_b('User Scan')}\n{DIV}\n  ▸ {_b('Found')} » 0"
+            )
+            return
+        cap = 100
+        shown = found[:cap]
+        await ctx.bot.send_message(
+            chat_id,
+            f"✦ {_b('User Scan')}\n{DIV}\n  ▸ {_b('Found')} » {len(found)}"
+        )
+        for u in shown:
+            who = u["name"] or str(u["id"])
+            uname = f" (@{u['username']})" if u["username"] else ""
+            await ctx.bot.send_message(
+                chat_id,
+                f"▸ {_b('ID')} » <code>{u['id']}</code>\n  ▸ {who}{uname}",
+                parse_mode="HTML",
+            )
+            await asyncio.sleep(0.5)
+        if len(found) > cap:
+            await ctx.bot.send_message(chat_id, f"▸ ...and {len(found) - cap} more.")
+    except Exception as e:
+        logging.exception("[SCAN] failed")
+        try:
+            await _teardown_account(phone)
+        except Exception:
+            pass
+        try:
+            await ctx.bot.send_message(chat_id, f"✙ Scan failed: {type(e).__name__}")
+        except Exception:
+            pass
+
+
 # ─── MAIN ──────────────────────────────────────────────────────────────────────
 async def main():
     global _bot_app_ref
@@ -2865,6 +4227,26 @@ async def main():
         CallbackQueryHandler(proxy_clear_cb,   pattern=r"^proxy_clear:"),
         CallbackQueryHandler(live_replace_cb,  pattern=r"^live_replace$"),
         CallbackQueryHandler(live_add_more_cb, pattern=r"^live_add_more$"),
+        CallbackQueryHandler(aichat_cb,          pattern=r"^aichat$"),
+        CallbackQueryHandler(aichat_toggle_cb,   pattern=r"^aichat_toggle$"),
+        CallbackQueryHandler(aichat_setlive_cb,  pattern=r"^aichat_setlive$"),
+        CallbackQueryHandler(aichat_setchan_cb,  pattern=r"^aichat_setchan$"),
+        CallbackQueryHandler(customname_cb,      pattern=r"^customname$"),
+        CallbackQueryHandler(cn_custom_cb,       pattern=r"^cn_custom$"),
+        CallbackQueryHandler(cn_last_cb,         pattern=r"^cn_last$"),
+        CallbackQueryHandler(cn_random_cb,       pattern=r"^cn_random$"),
+        CallbackQueryHandler(cn_random_go_cb,    pattern=r"^cn_random_go$"),
+        CallbackQueryHandler(cn_your_cb,         pattern=r"^cn_your$"),
+        CallbackQueryHandler(cn_append_last_cb,  pattern=r"^cn_append_last$"),
+        CallbackQueryHandler(cn_append_first_cb, pattern=r"^cn_append_first$"),
+        CallbackQueryHandler(cn_clear_cb,        pattern=r"^cn_clear$"),
+        CallbackQueryHandler(autobio_cb,         pattern=r"^autobio$"),
+        CallbackQueryHandler(autodp_cb,          pattern=r"^autodp$"),
+        CallbackQueryHandler(autodp_send_cb,     pattern=r"^autodp_send$"),
+        CallbackQueryHandler(autodp_apply_cb,    pattern=r"^autodp_apply$"),
+        CallbackQueryHandler(dmalert_cb,         pattern=r"^dmalert$"),
+        CallbackQueryHandler(userscan_cb,        pattern=r"^userscan$"),
+        CallbackQueryHandler(v3_back_cb,         pattern=r"^v3_back$"),
     ]
 
     conv = ConversationHandler(
@@ -2892,6 +4274,44 @@ async def main():
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_import_file),
             ],
             WAIT_PROXY: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_proxy)],
+            WAIT_AICHAT_LIVE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_aichat_live),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_AICHAT_CHANNEL: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_aichat_channel),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_CN_FIRST: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_cn_first),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_CN_LAST: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_cn_last),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_CN_APPEND: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_cn_append),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_BIO: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_bio),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_DMALERT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_dm_alert),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_DP: [
+                MessageHandler(filters.PHOTO & ~filters.COMMAND, got_dp_photo),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_dp_text),
+                CallbackQueryHandler(autodp_apply_cb, pattern=r"^autodp_done$"),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
+            WAIT_SCAN_LINK: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_scan_link),
+                CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
+            ],
         },
         fallbacks=[CommandHandler("cancel", cmd_cancel)],
         allow_reentry=True,
@@ -2925,6 +4345,7 @@ async def main():
             drop_pending_updates=True,
             allowed_updates=Update.ALL_TYPES,
         )
+        _ensure_dm_listeners()
         print("❀ Bot Lite is running!")
         try:
             await asyncio.Event().wait()
@@ -2932,6 +4353,7 @@ async def main():
             pass
         finally:
             _stop_global_watchdog()
+            _stop_dm_listeners()
             for ph in list(live_state):
                 await _teardown_account(ph)
             live_sessions.clear()
