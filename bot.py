@@ -795,7 +795,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"▰▰▰▰▰▰▰\n"
         f"▸ 𝐀𝐜𝐜𝐨𝐮𝐧𝐭𝐬: <b>{n}</b>\n"
         f"▸ 𝐂𝐡𝐨𝐨𝐬𝐞 𝐚𝐧 𝐨𝐩𝐭𝐢𝐨𝐧\n"
-        f"&lt;/&gt; <b>Developed by @ASHIK_VAI</b>",
+        f"&lt;/&gt; <b>Developed by @COBRA_VC_LIVE</b>",
         parse_mode="HTML",
         reply_markup=_kb_for_chat(chat_id)
     )
