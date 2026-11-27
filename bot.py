@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import random
+import shutil
 import time
 import traceback
 from datetime import datetime
@@ -158,6 +159,7 @@ AUTO_BIO_FILE = os.path.join(DATA_DIR, "auto_bio.json")
 DM_ALERT_FILE = os.path.join(DATA_DIR, "dm_alert_admins.json")
 CUSTOM_NAME_FILE = os.path.join(DATA_DIR, "custom_name.json")
 DP_PHOTOS_DIR = os.path.join(DATA_DIR, "dp_photos")
+DP_SEED_DIR = os.path.join(_SCRIPT_DIR, "assets", "dp_seed")
 LIVE_PARTICIPANTS_FILE = os.path.join(DATA_DIR, "live_participants.json")
 DP_GENDER_FILE = os.path.join(DATA_DIR, "dp_gender.json")
 PORT = int(os.environ.get("PORT", "10000"))
@@ -3190,6 +3192,75 @@ _DP_BOY_NAMES = [
     "MD Emon", "MD Rony", "MD Sakil", "MD Mehedi", "MD Rana", "MD Jubayer",
 ]
 
+# Natural full names (default draw for Random names + DP auto-name).
+# Real Bangladeshi first+last names — no celebrities, no fake titles.
+REAL_NAMES_BOY = [
+    "Rakib Hasan", "Tanvir Ahmed", "Arif Hossain", "Rifat Chowdhury",
+    "Sakib Rahman", "Naim Uddin", "Fahim Islam", "Sohel Rana",
+    "Imran Hossain", "Hridoy Ahmed", "Siam Hossain", "Rayhan Kabir",
+    "Parvez Alam", "Shohag Mia", "Rony Das", "Akash Saha",
+    "Mamun Rashid", "Jubayer Ahmed", "Ashik Rahman", "Sabbir Hossain",
+    "Nasim Ali", "Mehedi Hasan", "Emon Chowdhury", "Shakil Ahmed",
+]
+
+REAL_NAMES_GIRL = [
+    "Nusrat Jahan", "Maya Akter", "Priya Das", "Tanha Rahman",
+    "Riya Sultana", "Anika Tasnim", "Mim Akter", "Nisha Chowdhury",
+    "Sara Islam", "Tisha Ahmed", "Zara Khan", "Lamia Hasan",
+    "Sadia Rahman", "Faria Akter", "Nadia Sultana", "Ritu Das",
+    "Keya Ahmed", "Bristy Roy", "Tonni Akter", "Payel Ghosh",
+    "Rupa Saha", "Shila Rani", "Mitu Rahman", "Jannat Akter",
+]
+
+# Natural built-in bios (used when the admin has no custom bio list).
+# Short, realistic, premium — what a real young Bangladeshi person writes.
+BOY_BIOS = [
+    "ঢাকা থেকে। ক্রিকেট আর গান ভালোবাসি।",
+    "চট্টগ্রাম | ভ্রমণ পাগল | নিজের মতো থাকি",
+    "Coffee, books & late night chats.",
+    "ফুটবল খেলি, ছবি তুলি, ঘুরতে ভালোবাসি।",
+    "সিলেট থেকে। চা আর আড্ডা — এইটুকুই জীবন।",
+    "Bike rides, good food, simple life.",
+    "ঢাকা বিশ্ববিদ্যালয় | বই পড়ি | স্বপ্ন দেখি",
+    "গান শুনি, গিটার বাজাই, মাঝে মাঝে লিখি।",
+    "খুলনা থেকে। নদী, বৃষ্টি আর পুরনো গান ভালো লাগে।",
+    "Gym, cricket & weekend trips.",
+    "রাজশাহী | আমের শহর | শান্ত মানুষ",
+    "Photography lover. Dhaka streets, my lens.",
+]
+
+GIRL_BIOS = [
+    "ঢাকা থেকে। বই আর বৃষ্টি ভালোবাসি।",
+    "Coffee, cats & cozy evenings.",
+    "চট্টগ্রাম | সমুদ্র পাগল | নিজের মতো থাকি",
+    "গান গাই, ছবি আঁকি, স্বপ্ন দেখি।",
+    "Sylhet | Tea, books & slow mornings.",
+    "ভ্রমণ পাগল মেয়ে। পাহাড় আর সমুদ্র — দুটোই প্রিয়।",
+    "ঢাকা বিশ্ববিদ্যালয় | নাচ শিখি | হাসতে ভালোবাসি",
+    "Makeup, mehendi & good vibes only.",
+    "বরিশাল থেকে। নদী আর নৌকা — ছোটবেলার স্মৃতি।",
+    "Books, biryani & late night talks.",
+    "কুমিল্লা | রান্না করতে ভালোবাসি | শান্ত জীবন",
+    "Photography & sunsets. Chasing golden hour.",
+]
+
+
+def _pick_bio_for_account(phone, idx=0, custom_bios=None):
+    """Bio for one account. The admin's custom list (when given) wins;
+    otherwise gender-aware built-in pool: boy -> BOY_BIOS, girl -> GIRL_BIOS,
+    unknown gender -> combined pool, cycled by account index."""
+    if custom_bios:
+        return custom_bios[idx % len(custom_bios)]
+    genders = load_dp_gender()
+    g = genders.get(phone)
+    if g == "girl":
+        pool = GIRL_BIOS
+    elif g == "boy":
+        pool = BOY_BIOS
+    else:
+        pool = BOY_BIOS + GIRL_BIOS
+    return pool[idx % len(pool)]
+
 
 def _split_name(full: str):
     parts = (full or "").strip().split(None, 1)
@@ -3225,21 +3296,21 @@ def _cycle_names(firsts, lasts, count):
 
 def _random_names(count, phones=None):
     """Random names. If phones given, each account gets a gender-matched name:
-    girl -> GIRL_NAMES, boy -> RANDOM_NAMES, unknown -> mixed pool."""
+    girl -> REAL_NAMES_GIRL, boy -> REAL_NAMES_BOY, unknown -> mixed pool."""
     if phones:
         genders = load_dp_gender()
         out = []
         for ph in phones:
             g = genders.get(ph)
             if g == "girl":
-                pool = GIRL_NAMES
+                pool = REAL_NAMES_GIRL
             elif g == "boy":
-                pool = RANDOM_NAMES
+                pool = REAL_NAMES_BOY
             else:
-                pool = RANDOM_NAMES + GIRL_NAMES
+                pool = REAL_NAMES_BOY + REAL_NAMES_GIRL
             out.append(random.choice(pool))
         return out
-    pool = list(RANDOM_NAMES)
+    pool = list(REAL_NAMES_BOY + REAL_NAMES_GIRL)
     random.shuffle(pool)
     return [pool[i % len(pool)] for i in range(count)]
 
@@ -3318,6 +3389,34 @@ def _dp_photo_list_by_gender(g):
         return sorted(out)
     except OSError:
         return []
+
+
+def _seed_dp_photos():
+    """Seed bundled AI portraits (assets/dp_seed/<gender>/) into
+    DATA_DIR/dp_photos/<gender>/ once, at startup. Only fills a gender
+    folder that is EMPTY — never overwrites or deletes admin-added photos.
+    The folder IS the gender tag (same as got_dp_photo); dp_gender.json is
+    still written per account when a photo is applied. Missing assets folder
+    (e.g. old image) -> skip silently with one warning."""
+    try:
+        for gender in ("boy", "girl"):
+            dest = os.path.join(DP_PHOTOS_DIR, gender)
+            os.makedirs(dest, exist_ok=True)
+            if os.listdir(dest):
+                continue
+            src = os.path.join(DP_SEED_DIR, gender)
+            if not os.path.isdir(src):
+                logging.warning(f"[DP] seed folder missing: {src}")
+                continue
+            n = 0
+            for f in sorted(os.listdir(src)):
+                if f.lower().endswith((".jpg", ".jpeg", ".png")):
+                    shutil.copyfile(os.path.join(src, f), os.path.join(dest, f))
+                    n += 1
+            if n:
+                logging.info(f"[DP] seeded {n} {gender} photos")
+    except Exception:
+        logging.exception("[DP] seed failed")
 
 
 # ─── BULK PROFILE RUN (NAME / BIO / DP — SPACED OUT, FLOOD-SAFE) ───────────
@@ -4043,6 +4142,7 @@ async def autobio_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text(
         f"✦ {_b('Auto Bio')}\n{DIV}\n"
         f"Send bio (one line) or list (one per line) ▸\n\n"
+        f"Send 'default' for built-in natural bios ▸\n\n"
         f"Send /cancel to go back."
     )
     return WAIT_BIO
@@ -4054,18 +4154,23 @@ async def got_bio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     raw = (update.message.text or "").strip()
     if re.match(_MENU_BUTTON_REGEX, raw):
         return await menu_handler(update, ctx)
-    bios = _parse_lines(raw)
-    if not bios:
-        await update.message.reply_text("⌖ Send at least one bio, or /cancel.")
-        return WAIT_BIO
-    save_auto_bio({"bios": bios})
+    # "default" -> built-in natural bios, gender-aware per account.
+    # The admin's saved custom list is left untouched.
+    if raw.lower() == "default":
+        bios = None
+    else:
+        bios = _parse_lines(raw)
+        if not bios:
+            await update.message.reply_text("⌖ Send at least one bio, or /cancel.")
+            return WAIT_BIO
+        save_auto_bio({"bios": bios})
     accs = load_accounts()
     if not accs:
         await update.message.reply_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
         return MAIN_MENU
 
     async def worker(phone, client, info, idx):
-        await client(UpdateProfileRequest(about=bios[idx % len(bios)]))
+        await client(UpdateProfileRequest(about=_pick_bio_for_account(phone, idx, bios)))
         return None
 
     chat_id = update.effective_chat.id
@@ -4213,11 +4318,11 @@ async def _apply_dp(chat_id, ctx, mode="cycle"):
         else:
             gender = None
         if gender == "girl":
-            pool = GIRL_NAMES
+            pool = REAL_NAMES_GIRL
         elif gender == "boy":
-            pool = _DP_BOY_NAMES
+            pool = REAL_NAMES_BOY
         else:
-            pool = _DP_BOY_NAMES + GIRL_NAMES
+            pool = REAL_NAMES_BOY + REAL_NAMES_GIRL
         f, l = _split_name(random.choice(pool))
         try:
             await client(UpdateProfileRequest(first_name=f, last_name=l))
@@ -4577,6 +4682,7 @@ async def main():
             allowed_updates=Update.ALL_TYPES,
         )
         _ensure_dm_listeners()
+        _seed_dp_photos()
         print("❀ Bot Lite is running!")
         try:
             await asyncio.Event().wait()
