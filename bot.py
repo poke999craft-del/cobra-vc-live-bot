@@ -3195,12 +3195,12 @@ _DP_BOY_NAMES = [
 # Natural full names (default draw for Random names + DP auto-name).
 # Real Bangladeshi first+last names — no celebrities, no fake titles.
 REAL_NAMES_BOY = [
-    "Rakib Hasan", "Tanvir Ahmed", "Arif Hossain", "Rifat Chowdhury",
-    "Sakib Rahman", "Naim Uddin", "Fahim Islam", "Sohel Rana",
-    "Imran Hossain", "Hridoy Ahmed", "Siam Hossain", "Rayhan Kabir",
-    "Parvez Alam", "Shohag Mia", "Rony Das", "Akash Saha",
-    "Mamun Rashid", "Jubayer Ahmed", "Ashik Rahman", "Sabbir Hossain",
-    "Nasim Ali", "Mehedi Hasan", "Emon Chowdhury", "Shakil Ahmed",
+    "MD Rakib Hasan", "MD Tanvir Ahmed", "MD Arif Hossain", "MD Rifat Chowdhury",
+    "MD Sakib Rahman", "MD Naim Uddin", "MD Fahim Islam", "MD Sohel Rana",
+    "MD Imran Hossain", "MD Hridoy Ahmed", "MD Siam Hossain", "MD Rayhan Kabir",
+    "MD Parvez Alam", "MD Shohag Mia", "MD Mamun Rashid", "MD Jubayer Ahmed",
+    "MD Ashik Rahman", "MD Sabbir Hossain", "MD Nasim Ali", "MD Mehedi Hasan",
+    "MD Emon Chowdhury", "MD Shakil Ahmed", "MD Rony Das", "MD Akash Saha",
 ]
 
 REAL_NAMES_GIRL = [
@@ -3216,32 +3216,32 @@ REAL_NAMES_GIRL = [
 # Short, realistic, premium — what a real young Bangladeshi person writes.
 BOY_BIOS = [
     "ঢাকা থেকে। ক্রিকেট আর গান ভালোবাসি।",
-    "চট্টগ্রাম | ভ্রমণ পাগল | নিজের মতো থাকি",
-    "Coffee, books & late night chats.",
+    "চট্টগ্রাম থেকে। ঘুরতে ভালোবাসি, নিজের মতো থাকি।",
+    "Coffee, books and late night chats.",
     "ফুটবল খেলি, ছবি তুলি, ঘুরতে ভালোবাসি।",
-    "সিলেট থেকে। চা আর আড্ডা — এইটুকুই জীবন।",
+    "সিলেট থেকে। চা আর আড্ডা, এইটুকুই জীবন।",
     "Bike rides, good food, simple life.",
-    "ঢাকা বিশ্ববিদ্যালয় | বই পড়ি | স্বপ্ন দেখি",
+    "ঢাকা বিশ্ববিদ্যালয়। বই পড়ি, স্বপ্ন দেখি।",
     "গান শুনি, গিটার বাজাই, মাঝে মাঝে লিখি।",
     "খুলনা থেকে। নদী, বৃষ্টি আর পুরনো গান ভালো লাগে।",
-    "Gym, cricket & weekend trips.",
-    "রাজশাহী | আমের শহর | শান্ত মানুষ",
+    "Gym, cricket and weekend trips.",
+    "রাজশাহী থেকে। আমের শহর, শান্ত মানুষ।",
     "Photography lover. Dhaka streets, my lens.",
 ]
 
 GIRL_BIOS = [
     "ঢাকা থেকে। বই আর বৃষ্টি ভালোবাসি।",
-    "Coffee, cats & cozy evenings.",
-    "চট্টগ্রাম | সমুদ্র পাগল | নিজের মতো থাকি",
+    "Coffee, cats and cozy evenings.",
+    "চট্টগ্রাম থেকে। সমুদ্র ভালোবাসি, নিজের মতো থাকি।",
     "গান গাই, ছবি আঁকি, স্বপ্ন দেখি।",
-    "Sylhet | Tea, books & slow mornings.",
-    "ভ্রমণ পাগল মেয়ে। পাহাড় আর সমুদ্র — দুটোই প্রিয়।",
-    "ঢাকা বিশ্ববিদ্যালয় | নাচ শিখি | হাসতে ভালোবাসি",
-    "Makeup, mehendi & good vibes only.",
-    "বরিশাল থেকে। নদী আর নৌকা — ছোটবেলার স্মৃতি।",
-    "Books, biryani & late night talks.",
-    "কুমিল্লা | রান্না করতে ভালোবাসি | শান্ত জীবন",
-    "Photography & sunsets. Chasing golden hour.",
+    "Sylhet. Tea, books and slow mornings.",
+    "ভ্রমণ ভালোবাসি। পাহাড় আর সমুদ্র, দুটোই প্রিয়।",
+    "ঢাকা বিশ্ববিদ্যালয়। নাচ শিখি, হাসতে ভালোবাসি।",
+    "Makeup, mehendi and good vibes.",
+    "বরিশাল থেকে। নদী আর নৌকা, ছোটবেলার স্মৃতি।",
+    "Books, biryani and late night talks.",
+    "কুমিল্লা থেকে। রান্না করতে ভালোবাসি, শান্ত জীবন।",
+    "Photography and sunsets. Chasing golden hour.",
 ]
 
 
@@ -3393,26 +3393,27 @@ def _dp_photo_list_by_gender(g):
 
 def _seed_dp_photos():
     """Seed bundled AI portraits (assets/dp_seed/<gender>/) into
-    DATA_DIR/dp_photos/<gender>/ once, at startup. Only fills a gender
-    folder that is EMPTY — never overwrites or deletes admin-added photos.
-    The folder IS the gender tag (same as got_dp_photo); dp_gender.json is
-    still written per account when a photo is applied. Missing assets folder
+    DATA_DIR/dp_photos/<gender>/ at startup. Copies EVERY bundled file
+    whose filename is NOT already present in the target folder — never
+    overwrites or deletes existing/admin photos. Missing assets folder
     (e.g. old image) -> skip silently with one warning."""
     try:
         for gender in ("boy", "girl"):
             dest = os.path.join(DP_PHOTOS_DIR, gender)
             os.makedirs(dest, exist_ok=True)
-            if os.listdir(dest):
-                continue
             src = os.path.join(DP_SEED_DIR, gender)
             if not os.path.isdir(src):
                 logging.warning(f"[DP] seed folder missing: {src}")
                 continue
+            existing = set(os.listdir(dest))
             n = 0
             for f in sorted(os.listdir(src)):
-                if f.lower().endswith((".jpg", ".jpeg", ".png")):
-                    shutil.copyfile(os.path.join(src, f), os.path.join(dest, f))
-                    n += 1
+                if not f.lower().endswith((".jpg", ".jpeg", ".png")):
+                    continue
+                if f in existing:
+                    continue
+                shutil.copyfile(os.path.join(src, f), os.path.join(dest, f))
+                n += 1
             if n:
                 logging.info(f"[DP] seeded {n} {gender} photos")
     except Exception:
