@@ -3122,6 +3122,7 @@ async def _groq_reply(text: str, phone: str, sid: int):
     """Ask Groq. Returns reply text, or None on ANY failure (caller falls back)."""
     key = os.environ.get("GROQ_API_KEY") or ""
     if not key:
+        logging.warning("[AI-CHAT] Groq key MISSING")
         return None
     hkey = f"{phone}:{sid}"
     hist = list(_ai_history.get(hkey, []))
@@ -3153,6 +3154,7 @@ async def _groq_reply(text: str, phone: str, sid: int):
         hist.append({"role": "user", "content": text})
         hist.append({"role": "assistant", "content": reply})
         _ai_history[hkey] = hist[-12:]
+        logging.info(f"[AI-CHAT] Groq OK {_groq_model_for(text)}")
         return reply
     except Exception as e:
         logging.warning(f"[AI-CHAT] Groq failed: {type(e).__name__}")
@@ -3491,8 +3493,6 @@ def _make_dm_handler(phone, client):
             sid = getattr(sender, "id", None)
             if not sid or sid < 1000 or sid == 777000:
                 return
-            if is_admin_user(sid):
-                return
             me_id = _dm_me_ids.get(phone)
             if me_id and sid == me_id:
                 return
@@ -3546,6 +3546,8 @@ async def _handle_dm(phone, client, sid, sender, text):
                 pitched[key] = True
                 cfg["pitched"] = pitched
                 save_ai_chat(cfg)
+                logging.info(f"[AI-CHAT] pitch sent {phone}->{sid}")
+                logging.info(f"[AI-CHAT] pitch sent {phone}->{sid}")
             except Exception as e:
                 logging.warning(f"[AI-CHAT] pitch failed {phone}->{sid}: {e}")
             return
