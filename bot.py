@@ -14,6 +14,7 @@ import traceback
 from datetime import datetime
 from urllib.parse import urlparse
 from aiohttp import web
+import aiohttp
 
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -157,6 +158,8 @@ AUTO_BIO_FILE = os.path.join(DATA_DIR, "auto_bio.json")
 DM_ALERT_FILE = os.path.join(DATA_DIR, "dm_alert_admins.json")
 CUSTOM_NAME_FILE = os.path.join(DATA_DIR, "custom_name.json")
 DP_PHOTOS_DIR = os.path.join(DATA_DIR, "dp_photos")
+LIVE_PARTICIPANTS_FILE = os.path.join(DATA_DIR, "live_participants.json")
+DP_GENDER_FILE = os.path.join(DATA_DIR, "dp_gender.json")
 PORT = int(os.environ.get("PORT", "10000"))
 
 # ─── LOW-LOAD TUNING CONSTANTS ────────────────────────────────────────────────
@@ -2928,7 +2931,7 @@ def load_dm_alert():
     d = _load_json(DM_ALERT_FILE, {})
     if not isinstance(d, dict):
         d = {}
-    d.setdefault("enabled", False)
+    d.setdefault("enabled", True)
     d.setdefault("admins", [])
     return d
 
@@ -2951,17 +2954,40 @@ def save_custom_name(d):
 
 
 def _dm_alert_targets():
-    """Admin IDs for DM alerts: configured list, else all owners."""
+    """DM alert recipients: ALL owners always, plus any extra admins."""
     d = load_dm_alert()
-    ids = []
+    ids = [OWNER_ID] + [o for o in (admins.get("owners") or []) if o != OWNER_ID]
     for x in (d.get("admins") or []):
         try:
-            ids.append(int(x))
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v not in ids:
+            ids.append(v)
+    return ids
+
+
+def load_dp_gender():
+    d = _load_json(DP_GENDER_FILE, {})
+    return d if isinstance(d, dict) else {}
+
+
+def save_dp_gender(d):
+    return _atomic_json_write(DP_GENDER_FILE, d)
+
+
+def _load_live_participant_ids():
+    """IDs from the last User Scan (live_participants.json). Empty set if none."""
+    d = _load_json(LIVE_PARTICIPANTS_FILE, {})
+    if not isinstance(d, dict):
+        return set()
+    out = set()
+    for x in (d.get("ids") or []):
+        try:
+            out.add(int(x))
         except (TypeError, ValueError):
             pass
-    if ids:
-        return ids
-    return [OWNER_ID] + [o for o in (admins.get("owners") or []) if o != OWNER_ID]
+    return out
 
 
 # ─── AI CHAT ENGINE (BUILT-IN RULES ONLY — NO EXTERNAL AI, NO NETWORK) ─────
@@ -3060,12 +3086,106 @@ def ai_pitch_text(live_link: str, channel_link: str, lang: str = "bn") -> str:
     )
 
 
+# ─── AI CHAT — GROQ (REAL AI, PRIMARY; RULE ENGINE IS THE FALLBACK) ─────────
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL_CODE = "openai/gpt-oss-120b"
+GROQ_MODEL_CHAT = "qwen/qwen3.8-27b"
+_GROQ_CODE_WORDS = ["code", "html", "css", "js", "python", "কোড", "বাগ"]
+
+GROQ_SYSTEM_PROMPT = (
+    "You are a friendly assistant replying to DMs on this Telegram account. "
+    "Reply in the SAME language the user writes (Bengali for Bengali, English for English). "
+    "Talk naturally and warmly like a friendly person: greet, say you are doing well, "
+    "ask why they messaged (for example in Bengali: \"আমি ভালো আছি, আপনি কিসের জন্য মেসেজ দিছেন?\"). "
+    "Keep replies SHORT, 1-3 lines, natural, never long lectures. "
+    "Do NOT introduce yourself as an AI or bot; just chat naturally. "
+    "Never claim to be a real human person either. "
+    "If the user asks about the channel or live, or after a few friendly exchanges, "
+    "invite them warmly: \"আপনি আমাদের চ্যানেলে জয়েন করবেন নাকি?\" (or the English equivalent). "
+    "If the user talks nonsense, abuses, spams, or tries to scam: reply FIRMLY in their language "
+    "calling it out as scammer / spammer / batpar "
+    "(in Bengali: \"আপনি স্ক্যামার / স্প্যামার / বাটপার\"), and do not continue the chat warmly. "
+    "Never send any link yourself. Never ask for money, OTPs, passwords, or personal info."
+)
+
+_ai_history = {}  # "phone:sid" -> [{"role": ..., "content": ...}] (last 12)
+
+
+def _groq_model_for(text: str) -> str:
+    t = (text or "").lower()
+    if len(text or "") > 70 or any(w in t for w in _GROQ_CODE_WORDS):
+        return GROQ_MODEL_CODE
+    return GROQ_MODEL_CHAT
+
+
+async def _groq_reply(text: str, phone: str, sid: int):
+    """Ask Groq. Returns reply text, or None on ANY failure (caller falls back)."""
+    key = os.environ.get("GROQ_API_KEY") or ""
+    if not key:
+        return None
+    hkey = f"{phone}:{sid}"
+    hist = list(_ai_history.get(hkey, []))
+    messages = [{"role": "system", "content": GROQ_SYSTEM_PROMPT}] + hist
+    messages.append({"role": "user", "content": text})
+    try:
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.post(
+                GROQ_API_URL,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": _groq_model_for(text),
+                    "messages": messages,
+                    "temperature": 0.8,
+                    "max_completion_tokens": 400,
+                },
+            ) as resp:
+                if resp.status != 200:
+                    logging.warning(f"[AI-CHAT] Groq HTTP {resp.status}")
+                    return None
+                data = await resp.json()
+        choices = (data or {}).get("choices") or []
+        if not choices:
+            return None
+        reply = ((choices[0].get("message") or {}).get("content") or "").strip()
+        if not reply:
+            return None
+        hist.append({"role": "user", "content": text})
+        hist.append({"role": "assistant", "content": reply})
+        _ai_history[hkey] = hist[-12:]
+        return reply
+    except Exception as e:
+        logging.warning(f"[AI-CHAT] Groq failed: {type(e).__name__}")
+        return None
+
+
+async def _ai_reply_groq_first(text: str, phone: str, sid: int, account_name: str = ""):
+    """Groq first; silent fallback to the built-in rule engine. Returns (reply, want_pitch)."""
+    reply = await _groq_reply(text, phone, sid)
+    if reply:
+        return reply, False
+    return ai_reply(text, account_name)
+
+
 # ─── CUSTOM NAME HELPERS (PURE) ─────────────────────────────────────────────
 RANDOM_NAMES = [
     "MD Rakib", "MD Jakir", "MD Sakib", "MD Rahman", "MD Zubayer", "MD Tanvir",
     "MD Arif", "MD Fahim", "MD Naim", "MD Rafi", "MD Sohel", "MD Imran",
     "MD Hridoy", "MD Siam", "MD Rayhan", "MD Parvez", "MD Shohag", "MD Rony",
     "MD Akash", "MD Mamun", "MD Jubayer", "MD Ashik", "MD Sabbir", "MD Nasim",
+]
+
+GIRL_NAMES = [
+    "Maya", "Nusrat", "Jannat", "Priya", "Riya", "Anika", "Tanha", "Mim",
+    "Nisha", "Sara", "Tisha", "Zara", "Lamia", "Sadia", "Faria", "Nadia",
+    "Ritu", "Keya", "Bristy", "Tonni", "Payel", "Rupa", "Shila", "Mitu",
+]
+
+_DP_BOY_NAMES = [
+    "MD Rakib", "MD Sakib", "MD Jakir", "MD Rahman", "MD Zubayer", "Prince",
+    "MD Tanvir", "MD Rifat", "MD Arif", "MD Fahim", "MD Naim", "MD Shuvo",
+    "MD Hridoy", "MD Siam", "MD Rayhan", "MD Imran", "MD Sabbir", "MD Arman",
+    "MD Emon", "MD Rony", "MD Sakil", "MD Mehedi", "MD Rana", "MD Jubayer",
 ]
 
 
@@ -3101,7 +3221,22 @@ def _cycle_names(firsts, lasts, count):
     return out
 
 
-def _random_names(count):
+def _random_names(count, phones=None):
+    """Random names. If phones given, each account gets a gender-matched name:
+    girl -> GIRL_NAMES, boy -> RANDOM_NAMES, unknown -> mixed pool."""
+    if phones:
+        genders = load_dp_gender()
+        out = []
+        for ph in phones:
+            g = genders.get(ph)
+            if g == "girl":
+                pool = GIRL_NAMES
+            elif g == "boy":
+                pool = RANDOM_NAMES
+            else:
+                pool = RANDOM_NAMES + GIRL_NAMES
+            out.append(random.choice(pool))
+        return out
     pool = list(RANDOM_NAMES)
     random.shuffle(pool)
     return [pool[i % len(pool)] for i in range(count)]
@@ -3150,13 +3285,35 @@ def _extract_scan_users(participants, users_by_id, me_id=None):
 
 
 def _dp_photo_list():
+    """ALL stored photos: flat (untagged) + boy/ + girl/ subfolders."""
     try:
         os.makedirs(DP_PHOTOS_DIR, exist_ok=True)
-        return sorted(
-            os.path.join(DP_PHOTOS_DIR, f)
-            for f in os.listdir(DP_PHOTOS_DIR)
-            if f.lower().endswith((".jpg", ".jpeg", ".png"))
-        )
+        out = []
+        for root, _dirs, files in os.walk(DP_PHOTOS_DIR):
+            for f in files:
+                if f.lower().endswith((".jpg", ".jpeg", ".png")):
+                    out.append(os.path.join(root, f))
+        return sorted(out)
+    except OSError:
+        return []
+
+
+def _dp_photo_list_by_gender(g):
+    """Photos for one gender: that gender's folder + flat (untagged) photos."""
+    try:
+        os.makedirs(DP_PHOTOS_DIR, exist_ok=True)
+        out = []
+        for f in os.listdir(DP_PHOTOS_DIR):
+            p = os.path.join(DP_PHOTOS_DIR, f)
+            if os.path.isfile(p) and f.lower().endswith((".jpg", ".jpeg", ".png")):
+                out.append(p)
+        sub = os.path.join(DP_PHOTOS_DIR, g)
+        if os.path.isdir(sub):
+            for f in os.listdir(sub):
+                p = os.path.join(sub, f)
+                if os.path.isfile(p) and f.lower().endswith((".jpg", ".jpeg", ".png")):
+                    out.append(p)
+        return sorted(out)
     except OSError:
         return []
 
@@ -3261,9 +3418,8 @@ _ai_exchanges = {}        # "phone:sender_id" -> user message count
 
 
 def _dm_listeners_on() -> bool:
-    if load_ai_chat().get("enabled"):
-        return True
-    return bool(load_dm_alert().get("enabled"))
+    # DM Alert is always ON — listeners always run.
+    return True
 
 
 def _ensure_dm_listeners():
@@ -3352,18 +3508,18 @@ def _make_dm_handler(phone, client):
 async def _handle_dm(phone, client, sid, sender, text):
     """DM Alert notice + AI Chat reply for one incoming DM. Never initiates."""
     try:
-        d = load_dm_alert()
-        if d.get("enabled") and _bot_app_ref is not None:
+        if _bot_app_ref is not None:
             targets = _dm_alert_targets()
             name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or str(sid)
             uname = getattr(sender, "username", "") or ""
             who = f"{name} (@{uname})" if uname else name
+            live_tag = f"\n  ▸ {_b('Live')} » {_b('Yes')}" if sid in _load_live_participant_ids() else ""
             note = (
                 f"✦ {_b('DM Alert')}\n{DIV}\n"
                 f"  ▸ {who}\n"
                 f"  ▸ {_b('ID')} » <code>{sid}</code>\n"
                 f"  ▸ {_b('To')} » {phone}\n"
-                f"  ▸ {_b('Msg')} » {_h(text[:80])}"
+                f"  ▸ {_b('Msg')} » {_h(text[:80])}{live_tag}"
             )
             for tid in targets:
                 try:
@@ -3393,7 +3549,9 @@ async def _handle_dm(phone, client, sid, sender, text):
             except Exception as e:
                 logging.warning(f"[AI-CHAT] pitch failed {phone}->{sid}: {e}")
             return
-        reply, want_pitch = ai_reply(text, (load_accounts().get(phone) or {}).get("name", ""))
+        reply, want_pitch = await _ai_reply_groq_first(
+            text, phone, sid, (load_accounts().get(phone) or {}).get("name", "")
+        )
         await asyncio.sleep(random.uniform(2, 6))
         if want_pitch:
             if key not in pitched and live_link and channel_link:
@@ -3684,8 +3842,8 @@ async def cn_random_go_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not accs:
         await q.edit_message_text("◉ 𝐍𝐨 𝐚𝐜𝐜𝐨𝐮𝐧𝐭𝐬 𝐲𝐞𝐭.")
         return MAIN_MENU
-    names = _random_names(len(accs))
     phones = list(accs.keys())
+    names = _random_names(len(accs), phones)
     targets = {}
     for ph, nm in zip(phones, names):
         f, l = _split_name(nm)
@@ -3926,6 +4084,7 @@ def _autodp_panel():
     markup = InlineKeyboardMarkup([
         [Btn(f"▸ {_b('Send Photos')}", callback_data="autodp_send", style="primary"),
          Btn(f"▸ {_b('Apply Stored')}", callback_data="autodp_apply", style="primary")],
+        [Btn(f"▸ {_b('All')}", callback_data="autodp_all", style="primary")],
         _back_row(),
     ])
     return text, markup
@@ -3973,16 +4132,41 @@ async def got_dp_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         tg_file = await update.message.photo[-1].get_file()
         await tg_file.download_to_drive(path)
         total = len(_dp_photo_list())
+        ctx.user_data["dp_pending"] = path
         await update.message.reply_text(
             f"❀ {_b('Photo Saved')} » {total}\n"
-            f"Send more, or tap Done ▸",
+            f"Boy or Girl ▸",
             reply_markup=InlineKeyboardMarkup([
+                [Btn(f"▸ {_b('Boy')}", callback_data="autodp_gender:boy", style="primary"),
+                 Btn(f"▸ {_b('Girl')}", callback_data="autodp_gender:girl", style="primary")],
                 [Btn(f"❀ {_b('Done')}", callback_data="autodp_done", style="success")]
             ])
         )
     except Exception as e:
         logging.exception("[DP] save failed")
         await update.message.reply_text(f"✙ Photo save failed: {e}")
+    return WAIT_DP
+
+
+async def autodp_gender_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    gender = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    path = ctx.user_data.pop("dp_pending", None)
+    if gender in ("boy", "girl") and path and os.path.isfile(path):
+        try:
+            dest_dir = os.path.join(DP_PHOTOS_DIR, gender)
+            os.makedirs(dest_dir, exist_ok=True)
+            os.replace(path, os.path.join(dest_dir, os.path.basename(path)))
+            await q.edit_message_text(f"❀ {_b('Photo Saved')} » {_b(gender.capitalize())}")
+        except Exception as e:
+            logging.exception("[DP] gender move failed")
+            await q.edit_message_text(f"✙ Photo move failed: {e}")
+    else:
+        await q.edit_message_text(f"⌖ {_b('No Photo')} ▸")
     return WAIT_DP
 
 
@@ -4018,7 +4202,34 @@ async def _apply_dp(chat_id, ctx, mode="cycle"):
         photo = random.choice(photos) if mode == "random" else photos[idx % len(photos)]
         up = await client.upload_file(photo)
         await client(UploadProfilePhotoRequest(file=up))
-        return None
+        # Auto matching name from the photo's gender (same profile-update call
+        # the Custom Name worker uses). Untagged photos -> combined pool.
+        if "/boy/" in photo:
+            gender = "boy"
+        elif "/girl/" in photo:
+            gender = "girl"
+        else:
+            gender = None
+        if gender == "girl":
+            pool = GIRL_NAMES
+        elif gender == "boy":
+            pool = _DP_BOY_NAMES
+        else:
+            pool = _DP_BOY_NAMES + GIRL_NAMES
+        f, l = _split_name(random.choice(pool))
+        try:
+            await client(UpdateProfileRequest(first_name=f, last_name=l))
+        except Exception as e:
+            logging.warning(f"[DP] name failed {phone}: {e}")
+            return None
+        if gender:
+            try:
+                g = load_dp_gender()
+                g[phone] = gender
+                save_dp_gender(g)
+            except Exception:
+                pass
+        return _join_name(f, l)
 
     await ctx.bot.send_message(chat_id, f"〇 {_b('Auto DP')} — {_b('Started')} ▸")
     asyncio.create_task(_bulk_run_guarded(chat_id, ctx, "Auto DP", worker))
@@ -4034,18 +4245,30 @@ async def autodp_apply_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return MAIN_MENU
 
 
+async def autodp_all_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """All: every account gets a new DP at once (rotation through the pool)."""
+    q = update.callback_query
+    if not is_admin_user(q.from_user.id):
+        await q.answer("✙ Owner/admin only!", show_alert=True)
+        return MAIN_MENU
+    await q.answer()
+    await _apply_dp(q.message.chat_id, ctx, mode="all")
+    return MAIN_MENU
+
+
 # ── DM ALERT ──
 def _dmalert_panel():
     d = load_dm_alert()
-    on = bool(d.get("enabled"))
     ids = d.get("admins") or []
+    owners_n = 1 + len(admins.get("owners") or [])
     text = (
         f"✦ {_b('DM Alert')}\n{DIV}\n"
-        f"  ▸ {_b('Status')} » {_b('ON') if on else _b('OFF')}\n"
-        f"  ▸ {_b('Admins')} » {len(ids) if ids else _b('Owners')}\n"
+        f"  ▸ {_b('Status')} » {_b('Always ON')}\n"
+        f"  ▸ {_b('Owners')} » {owners_n}\n"
+        f"  ▸ {_b('Extra')} » {len(ids)}\n"
         f"{DIV}\n"
         f"Send IDs (one per line) ▸\n"
-        f"'owners' = owners, 'off' = stop."
+        f"'owners' = owners only."
     )
     markup = InlineKeyboardMarkup([
         _back_row(),
@@ -4075,11 +4298,6 @@ async def got_dm_alert(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await menu_handler(update, ctx)
     d = load_dm_alert()
     low = raw.lower()
-    if low == "off":
-        d["enabled"] = False
-        save_dm_alert(d)
-        await update.message.reply_text(f"✙ {_b('DM Alert')} — {_b('OFF')}")
-        return MAIN_MENU
     if low == "owners":
         d["enabled"] = True
         d["admins"] = []
@@ -4096,7 +4314,7 @@ async def got_dm_alert(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if t.isdigit():
             ids.append(int(t))
     if not ids:
-        await update.message.reply_text("⌖ Send numeric IDs, 'owners' or 'off'.")
+        await update.message.reply_text("⌖ Send numeric IDs, or 'owners'.")
         return WAIT_DMALERT
     d["enabled"] = True
     d["admins"] = sorted(set(ids))
@@ -4177,6 +4395,15 @@ async def _run_user_scan(chat_id, ctx, phone, link):
         except Exception:
             pass
         await _teardown_account(phone)
+        if found:
+            try:
+                _atomic_json_write(LIVE_PARTICIPANTS_FILE, {
+                    "live_link": link,
+                    "time": int(time.time()),
+                    "ids": [u["id"] for u in found],
+                })
+            except Exception:
+                logging.exception("[SCAN] save participants failed")
         if not found:
             await ctx.bot.send_message(
                 chat_id,
@@ -4244,6 +4471,7 @@ async def main():
         CallbackQueryHandler(autodp_cb,          pattern=r"^autodp$"),
         CallbackQueryHandler(autodp_send_cb,     pattern=r"^autodp_send$"),
         CallbackQueryHandler(autodp_apply_cb,    pattern=r"^autodp_apply$"),
+        CallbackQueryHandler(autodp_all_cb,      pattern=r"^autodp_all$"),
         CallbackQueryHandler(dmalert_cb,         pattern=r"^dmalert$"),
         CallbackQueryHandler(userscan_cb,        pattern=r"^userscan$"),
         CallbackQueryHandler(v3_back_cb,         pattern=r"^v3_back$"),
@@ -4306,6 +4534,7 @@ async def main():
                 MessageHandler(filters.PHOTO & ~filters.COMMAND, got_dp_photo),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_dp_text),
                 CallbackQueryHandler(autodp_apply_cb, pattern=r"^autodp_done$"),
+                CallbackQueryHandler(autodp_gender_cb, pattern=r"^autodp_gender:"),
                 CallbackQueryHandler(v3_back_cb, pattern=r"^v3_back$"),
             ],
             WAIT_SCAN_LINK: [
